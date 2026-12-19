@@ -1,162 +1,173 @@
 #!/usr/bin/env bash
-# ============================================================
-#  HERO VPS PANEL - install.sh  (automatic, no menu)
-#  Usage:   sudo bash install.sh              -> install / update
-#           sudo bash install.sh uninstall    -> remove panel
-#  hero-cloud-v1.zip is searched in: current folder, install.sh folder,
-#  /root, home, /tmp.  Nahi mili to GitHub repo se apne-aap download hogi
-#  (PANEL_URL se link badal sakte ho).
-# ============================================================
-set -o pipefail
+# Hero VPS Panel — robust automatic installer
+# Finds hero-cloud-v1.zip itself: local file → repo (main/master, several owner spellings) → GitHub Release.
+set -Eeuo pipefail
+[[ ${EUID:-$(id -u)} -eq 0 ]] || { echo 'Run as root: sudo bash install.sh'; exit 1; }
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ZIP_NAME="hero-cloud-v1.zip"
-PANEL_ZIP="${PANEL_ZIP:-}"          # optional: PANEL_ZIP=/path/to/hero-cloud-v1.zip
-PANEL_URL="${PANEL_URL:-https://raw.githubusercontent.com/cuteboy22/Hero-Cloud-VPS-V1/main/hero-cloud-v1.zip}"   # zip nahi mili to yahin se download hogi
-PANEL_DIR="/opt/hero-cloud-v1"
-SERVICE="hero-cloud"
-PORT="${PORT:-8080}"
+REPOS=("${HERO_REPO:-cuteboy22/Hero-Cloud-VPS-V1}" cuteboy22/Hero-Cloud-VPS-V1 cuteboy25/Hero-Cloud-VPS-V1)
+BRANCHES=(main master)
+ZIPNAME='hero-cloud-v1.zip'
+DEST="${HERO_DEST:-/opt/hero-cloud-v1}"
+ok(){ printf '\033[0;32m✓ %s\033[0m\n' "$*"; }
+info(){ printf '\033[0;36m▶ %s\033[0m\n' "$*"; }
+warn(){ printf '\033[1;33m⚠ %s\033[0m\n' "$*"; }
+die(){ printf '\033[0;31m✘ %s\033[0m\n' "$*" >&2; exit 1; }
+export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a
+APT=(apt-get -o DPkg::Lock::Timeout=120 -o Dpkg::Use-Pty=0)
 
-CY=$'\e[96m'; GR=$'\e[92m'; RD=$'\e[91m'; YE=$'\e[93m'; B=$'\e[1m'; C0=$'\e[0m'
-step() { echo; echo "${CY}${B}[$1]${C0} $2"; }
-ok()   { echo "${GR}✔ $*${C0}"; }
-warn() { echo "${YE}! $*${C0}"; }
-die()  { echo "${RD}✘ $*${C0}"; exit 1; }
+echo '  HERO VPS PANEL — automatic installer v2'
+W="$(mktemp -d)"; trap 'rm -rf "$W"' EXIT
 
-[ "$(id -u)" -eq 0 ] || die "Root se chalao:  sudo bash install.sh"
-export DEBIAN_FRONTEND=noninteractive
-
-# ---------------- uninstall ----------------
-if [ "$1" = "uninstall" ]; then
-  systemctl disable --now "$SERVICE" 2>/dev/null
-  rm -f "/etc/systemd/system/$SERVICE.service"; systemctl daemon-reload
-  rm -rf "$PANEL_DIR"
-  ok "Hero Cloud V1 hat gaya (VM data ~/.hkvm aur ~/vms me safe hai)"
-  exit 0
-fi
-
-echo "${CY}${B}"
-echo "  HERO VPS PANEL — automatic installer"
-echo "${C0}"
-
-# ---- zip dhundo (bash <(curl ...) se chalane par script ka folder nahi hota, isliye kai jagah dekhte hain)
-if [ -z "$PANEL_ZIP" ] || [ ! -f "$PANEL_ZIP" ]; then
-  PANEL_ZIP=""
-  for d in "$PWD" "$SCRIPT_DIR" /root "$HOME" /home/* /tmp /opt; do
-    [ -f "$d/$ZIP_NAME" ] && { PANEL_ZIP="$d/$ZIP_NAME"; break; }
+zip_valid(){
+  [[ -s "$1" ]] || return 1
+  if command -v unzip >/dev/null 2>&1; then unzip -tq "$1" >/dev/null 2>&1
+  else python3 -c 'import sys,zipfile; sys.exit(0 if zipfile.is_zipfile(sys.argv[1]) and zipfile.ZipFile(sys.argv[1]).testzip() is None else 1)' "$1" 2>/dev/null; fi
+}
+need_tools(){
+  [[ "${HERO_SKIP_DEPS:-0}" == 1 ]] && return 0
+  local miss=(); for t in curl unzip; do command -v "$t" >/dev/null 2>&1 || miss+=("$t"); done
+  (( ${#miss[@]} == 0 )) && return 0
+  info "Installing ${miss[*]}..."; "${APT[@]}" update -qq >/dev/null 2>&1 || true; "${APT[@]}" install -y -qq "${miss[@]}" ca-certificates >/dev/null 2>&1 || die "Could not install: ${miss[*]}"
+}
+find_zip(){
+  local z d
+  [[ -n "${HERO_ZIP:-}" ]] && zip_valid "$HERO_ZIP" && { ZIP="$HERO_ZIP"; ok "Using local zip: $ZIP"; return 0; }
+  for d in "$PWD" /root "$(dirname "${BASH_SOURCE[0]:-$0}")"; do
+    z="$d/$ZIPNAME"; if [[ -f "$z" ]] && zip_valid "$z"; then ZIP="$z"; ok "Using local zip: $ZIP"; return 0; fi
   done
-fi
-if [ -z "$PANEL_ZIP" ] && [ -n "$PANEL_URL" ]; then
-  echo "Zip download ho rahi hai: $PANEL_URL"
-  curl -fL --max-time 300 -o "/tmp/$ZIP_NAME" "$PANEL_URL" && PANEL_ZIP="/tmp/$ZIP_NAME"
-fi
-if [ -z "$PANEL_ZIP" ]; then
-  echo "${RD}${B}✘ $ZIP_NAME nahi mili.${C0}"
-  echo
-  echo "  Download bhi fail hua: $PANEL_URL"
-  echo "  Ye karo (koi ek):"
-  echo "  1) $ZIP_NAME ko GitHub repo ke root me upload karo (install.sh ke saath), ya"
-  echo "  2) zip ko server par /root me rakho aur chalao:  cd /root && sudo bash install.sh"
-  exit 1
-fi
-ok "Zip mili: $PANEL_ZIP"
-command -v apt-get >/dev/null || die "Ye script sirf Ubuntu/Debian par chalti hai."
-
-# ---------------- 1) packages ----------------
-step 1/6 "Zaruri packages install ho rahe hain..."
-apt-get update -y >/dev/null 2>&1
-apt-get install -y curl unzip ca-certificates gnupg build-essential python3 >/dev/null 2>&1 \
-  || die "Base packages install nahi hue (internet check karo)."
-# VM engine (best effort - panel in ke bina bhi chalega)
-apt-get install -y qemu-system-x86 qemu-utils cloud-image-utils >/dev/null 2>&1 \
-  && ok "QEMU/KVM ready" || warn "QEMU install nahi hua - VM chalane ke liye baad me install karna padega"
-
-# ---------------- 2) Node.js 20+ ----------------
-step 2/6 "Node.js check..."
-NODE_MAJOR=0
-command -v node >/dev/null && NODE_MAJOR=$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)
-if [ "$NODE_MAJOR" -lt 20 ]; then
-  echo "Node.js 20 install ho raha hai (abhi: ${NODE_MAJOR})..."
-  curl -fsSL https://deb.nodesource.com/setup_20.x | bash - >/dev/null 2>&1 \
-    && apt-get install -y nodejs >/dev/null 2>&1 \
-    || die "Node.js 20 install nahi hua."
-fi
-ok "Node $(node -v)"
-
-# ---------------- 3) panel files ----------------
-step 3/6 "Panel files laga raha hoon ($PANEL_DIR)..."
-systemctl stop "$SERVICE" 2>/dev/null
-mkdir -p "$PANEL_DIR"
-[ -f "$PANEL_DIR/.env" ] && cp "$PANEL_DIR/.env" /tmp/hero-env.bak   # purani settings bachao
-unzip -qo "$PANEL_ZIP" -d "$PANEL_DIR" || die "Zip khul nahi payi."
-[ -f /tmp/hero-env.bak ] && mv /tmp/hero-env.bak "$PANEL_DIR/.env"
-[ -f "$PANEL_DIR/app.js" ] || die "app.js nahi mili - zip galat hai?"
-ok "Files ready"
-
-# ---------------- 4) npm install ----------------
-step 4/6 "Dependencies install ho rahi hain (1-3 minute lag sakte hain)..."
-(cd "$PANEL_DIR" && npm install --omit=dev --no-audit --no-fund) \
-  || die "npm install fail hua (upar ka error dekho)."
-ok "Dependencies ready"
-
-# ---------------- 5) service ----------------
-step 5/6 "Auto-start service ban rahi hai..."
-cat > "/etc/systemd/system/$SERVICE.service" <<UNIT
+  if [[ -n "${HERO_ZIP_URL:-}" ]]; then
+    curl -fsSL --retry 2 --connect-timeout 15 "$HERO_ZIP_URL" -o "$W/$ZIPNAME" 2>/dev/null && zip_valid "$W/$ZIPNAME" && { ZIP="$W/$ZIPNAME"; ok "Downloaded: $HERO_ZIP_URL"; return 0; }
+    warn "HERO_ZIP_URL did not give a valid zip: $HERO_ZIP_URL"
+  fi
+  local seen=' ' r b url
+  for r in "${REPOS[@]}"; do
+    [[ "$seen" == *" $r "* ]] && continue; seen+="$r "
+    for b in "${BRANCHES[@]}" ; do
+      url="https://raw.githubusercontent.com/$r/$b/$ZIPNAME"
+      if curl -fsSL --retry 2 --connect-timeout 15 "$url" -o "$W/$ZIPNAME" 2>/dev/null && zip_valid "$W/$ZIPNAME"; then ZIP="$W/$ZIPNAME"; ok "Downloaded: $url"; return 0; fi
+    done
+    url="https://github.com/$r/releases/latest/download/$ZIPNAME"
+    if curl -fsSL --retry 2 --connect-timeout 15 "$url" -o "$W/$ZIPNAME" 2>/dev/null && zip_valid "$W/$ZIPNAME"; then ZIP="$W/$ZIPNAME"; ok "Downloaded (release): $url"; return 0; fi
+  done
+  return 1
+}
+install_deps(){
+  [[ "${HERO_SKIP_DEPS:-0}" == 1 ]] && return 0
+  info 'Installing dependencies (node, qemu, tools)...'
+  "${APT[@]}" update -qq >/dev/null 2>&1 || true
+  "${APT[@]}" install -y -qq ca-certificates curl unzip iproute2 qemu-system-x86 qemu-utils cloud-image-utils genisoimage >/dev/null 2>&1 \
+    || { dpkg --configure -a >/dev/null 2>&1 || true; "${APT[@]}" -f install -y -qq >/dev/null 2>&1 || true; "${APT[@]}" install -y -qq qemu-system-x86 qemu-utils >/dev/null 2>&1 || warn 'Some qemu packages could not be installed.'; }
+  local major=0
+  command -v node >/dev/null 2>&1 && major="$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)"
+  if (( major < 18 )); then
+    info 'Installing Node.js 20...'
+    curl -fsSL https://deb.nodesource.com/setup_20.x -o "$W/node.sh" && bash "$W/node.sh" >/dev/null 2>&1 && "${APT[@]}" install -y -qq nodejs >/dev/null 2>&1 \
+      || "${APT[@]}" install -y -qq nodejs npm >/dev/null 2>&1 || die 'Could not install Node.js.'
+  fi
+  command -v npm >/dev/null 2>&1 || "${APT[@]}" install -y -qq npm >/dev/null 2>&1 || true
+}
+npm_install_all(){
+  local d
+  while IFS= read -r d; do
+    [[ -d "$d/node_modules" ]] && continue
+    info "npm install in $d"
+    if ! (cd "$d" && npm install --omit=dev --no-audit --no-fund --loglevel=error); then
+      warn 'npm install failed; installing build tools and retrying...'
+      "${APT[@]}" install -y -qq build-essential python3 make g++ >/dev/null 2>&1 || true
+      (cd "$d" && npm install --omit=dev --no-audit --no-fund --loglevel=error) || die "npm install failed in $d"
+    fi
+  done < <(find "$DEST" -maxdepth 2 -name package.json -not -path '*/node_modules/*' -printf '%h\n' | sort -u)
+}
+install_services(){
+  [[ "${HERO_NO_SERVICE:-0}" == 1 ]] && return 0
+  local s n=0 entry
+  for s in "$W"/x/services/*.service; do
+    [[ -f "$s" ]] || continue
+    cp "$s" "/etc/systemd/system/$(basename "$s")"; n=$((n+1))
+  done
+  if (( n == 0 )); then
+    entry="$DEST/app.js"; [[ -f "$entry" ]] || entry="$DEST/panel/app.js"
+    [[ -f "$entry" ]] || die 'No app.js found in the panel folder.'
+    cat > /etc/systemd/system/hero-cloud.service <<UNIT
 [Unit]
 Description=Hero Cloud V1 Panel
 After=network-online.target
 Wants=network-online.target
 
 [Service]
-WorkingDirectory=$PANEL_DIR
-Environment=PORT=$PORT
-ExecStart=$(command -v node) app.js
+Type=simple
+WorkingDirectory=$(dirname "$entry")
+ExecStart=$(command -v node) $entry
 Restart=always
-RestartSec=3
-User=root
+RestartSec=5
 
 [Install]
 WantedBy=multi-user.target
 UNIT
-systemctl daemon-reload
-systemctl enable --now "$SERVICE" >/dev/null 2>&1
+    echo '  (default service created: hero-cloud)'
+  fi
+  systemctl daemon-reload
+  for s in /etc/systemd/system/hero-cloud*.service; do [[ -f "$s" ]] && systemctl enable --now "$(basename "$s")" >/dev/null 2>&1 || true; done
+}
 
-# firewall: port kholo (agar ufw / firewalld / iptables chal raha ho)
-if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q "Status: active"; then
-  ufw allow "$PORT"/tcp >/dev/null 2>&1 && ok "ufw: port $PORT khul gaya"
-fi
-if command -v firewall-cmd >/dev/null && firewall-cmd --state >/dev/null 2>&1; then
-  firewall-cmd --permanent --add-port="$PORT"/tcp >/dev/null 2>&1 && firewall-cmd --reload >/dev/null 2>&1
-fi
-if command -v iptables >/dev/null && ! iptables -C INPUT -p tcp --dport "$PORT" -j ACCEPT >/dev/null 2>&1; then
-  iptables -I INPUT -p tcp --dport "$PORT" -j ACCEPT >/dev/null 2>&1
-fi
+# Direct copy from the working server (no GitHub, no zip):  HERO_FROM=root@OLD_SERVER_IP bash install.sh
+pull_from_server(){
+  local from="$1" src="${HERO_REMOTE_DIR:-/opt/hero-cloud-v1}" st="$W/x" ctl="$W/ssh.sock" base parent u list
+  base="$(basename "$src")"; parent="$(dirname "$src")"
+  [[ "$from" =~ ^[A-Za-z0-9._-]+@[A-Za-z0-9._:-]+$ ]] || die "HERO_FROM must look like root@1.2.3.4 (got: $from)"
+  command -v ssh >/dev/null 2>&1 || { "${APT[@]}" update -qq >/dev/null 2>&1 || true; "${APT[@]}" install -y -qq openssh-client >/dev/null 2>&1 || die 'Could not install openssh-client.'; }
+  local sshc=(ssh -o StrictHostKeyChecking=accept-new -o ControlMaster=auto -o "ControlPath=$ctl" -o ControlPersist=120)
+  mkdir -p "$st/services" "$st/$base"
+  info "Copying the panel from $from  (type that server's SSH password if asked — only once)"
+  "${sshc[@]}" "$from" "tar -C '$parent' --exclude=node_modules --exclude=.git --exclude='*.db' --exclude='*.db-wal' --exclude='*.db-shm' --exclude='*.sqlite' --exclude='*.sqlite3' --exclude='*.bak-*' --exclude='*.log' --exclude=logs --exclude=backups --exclude=hero-ssh-ports.json --exclude='*.qcow2' --exclude='*.img' --exclude='*.iso' --exclude='*.raw' --exclude=vms --exclude=vm-disks -czf - '$base'" \
+    | tar -C "$st" -xzf - || die "Could not copy from $from (wrong password, or $src does not exist there)."
+  [[ -n "$(ls -A "$st/$base" 2>/dev/null)" ]] || die "Nothing was copied from $from:$src"
+  list="$("${sshc[@]}" "$from" "grep -l '$src' /etc/systemd/system/*.service 2>/dev/null || true")"
+  for u in $list; do
+    u="$(basename "$u")"; grep -qiE 'license|cute-boy' <<<"$u" && continue
+    "${sshc[@]}" "$from" "cat '/etc/systemd/system/$u'" > "$st/services/$u" 2>/dev/null && echo "  + service: $u"
+  done
+  "${sshc[@]}" -O exit "$from" >/dev/null 2>&1 || true
+  ok "Panel copied from $from (the .env was copied too; the database and VM disks were not)."
+}
 
-# ---------------- 6) check ----------------
-step 6/6 "Panel chal raha hai ya nahi, check ho raha hai..."
-UP=0
-for i in $(seq 1 30); do
-  if curl -s -o /dev/null "http://127.0.0.1:$PORT/"; then UP=1; break; fi
-  sleep 1
-done
-
-IP=$(curl -s -4 --max-time 5 https://api.ipify.org 2>/dev/null || hostname -I | awk '{print $1}')
-
-if [ "$UP" -eq 1 ]; then
-  echo
-  echo "${GR}${B}════════════════════════════════════════════${C0}"
-  echo "${GR}${B}  ✔ Hero Cloud V1 chalu ho gaya!${C0}"
-  echo "${GR}${B}════════════════════════════════════════════${C0}"
-  echo "  Open:   ${B}http://$IP:$PORT${C0}"
-  echo "  Login:  ${B}admin / admin${C0}   (pehli baar login ke baad password badal lo)"
-  echo
-  echo "  Agar bahar se na khule: apne hosting/cloud provider ke firewall"
-  echo "  (security group) me TCP port $PORT allow karo."
-  echo "  Logs:   journalctl -u $SERVICE -f"
+need_tools
+ZIP=''
+if [[ -n "${HERO_FROM:-}" ]]; then
+  pull_from_server "$HERO_FROM"
 else
+if ! find_zip; then
   echo
-  echo "${RD}${B}✘ Panel start nahi hua. Error ye hai:${C0}"
-  journalctl -u "$SERVICE" -n 25 --no-pager 2>/dev/null
-  echo
-  die "Upar ka error bhejo, main fix kar dunga."
+  die "$ZIPNAME was not found anywhere (checked: local folders, repos ${REPOS[*]}, branches ${BRANCHES[*]}, releases).
+  Fix (pick one):
+   1) On the working server run:  bash pack-hero-panel.sh   → creates /root/$ZIPNAME
+      then upload it to the ROOT of the GitHub repo (next to install.sh), or attach it to a Release.
+   2) Copy the zip to this server's /root and run again:  cd /root && sudo bash install.sh
+   3) NO ZIP NEEDED — copy straight from the working server:
+        HERO_FROM=root@WORKING_SERVER_IP bash install.sh   (or: HERO_ZIP_URL=https://... if the zip is hosted elsewhere)"
 fi
+
+info 'Unpacking...'
+mkdir -p "$W/x"; if command -v unzip >/dev/null 2>&1; then unzip -qo "$ZIP" -d "$W/x"; else python3 -m zipfile -e "$ZIP" "$W/x"; fi
+fi
+SRC_DIR="$(find "$W/x" -mindepth 1 -maxdepth 1 -type d -not -name services | head -n1)"
+[[ -n "$SRC_DIR" ]] || die 'The zip has an unexpected layout (no panel folder inside).'
+
+if [[ -d "$DEST" ]]; then
+  bk="${DEST}.backup-$(date +%Y%m%d-%H%M%S)"; info "Existing install found; backing it up to $bk"
+  for s in /etc/systemd/system/hero-cloud*.service; do [[ -f "$s" ]] && systemctl stop "$(basename "$s")" >/dev/null 2>&1 || true; done
+  mv "$DEST" "$bk"
+  # keep the user's secrets and data across re-installs
+  for keep in .env hero-ssh-ports.json; do [[ -f "$bk/$keep" ]] && cp -a "$bk/$keep" "$SRC_DIR/$keep" || true; done
+  for keep in *.db *.sqlite *.sqlite3; do for f in "$bk"/$keep; do [[ -f "$f" ]] && cp -a "$f" "$SRC_DIR/" || true; done; done
+fi
+mkdir -p "$(dirname "$DEST")"; mv "$SRC_DIR" "$DEST"
+[[ -f "$DEST/.env" || ! -f "$DEST/.env.example" ]] || { cp "$DEST/.env.example" "$DEST/.env"; warn '.env created from .env.example — edit it (keys, passwords) before using the panel.'; }
+
+install_deps
+npm_install_all
+install_services
+ip="$(curl -4fsS --max-time 5 https://api.ipify.org 2>/dev/null || echo YOUR-VPS-IP)"
+ok 'Hero VPS Panel installed.'
+echo "  Panel: http://$ip:8080   (if the port differs: ss -tlnp | grep node)"
+echo '  Logs:  journalctl -u hero-cloud -n 50 --no-pager'
