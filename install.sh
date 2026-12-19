@@ -76,7 +76,7 @@ npm_install_all(){
       "${APT[@]}" install -y -qq build-essential python3 make g++ >/dev/null 2>&1 || true
       (cd "$d" && npm install --omit=dev --no-audit --no-fund --loglevel=error) || die "npm install failed in $d"
     fi
-  done < <(find "$DEST" -maxdepth 2 -name package.json -not -path '*/node_modules/*' -printf '%h\n' | sort -u)
+  done < <(find "$DEST" -maxdepth 3 -name package.json -not -path '*/node_modules/*' -printf '%h\n' | sort -u)
 }
 install_services(){
   [[ "${HERO_NO_SERVICE:-0}" == 1 ]] && return 0
@@ -86,8 +86,10 @@ install_services(){
     cp "$s" "/etc/systemd/system/$(basename "$s")"; n=$((n+1))
   done
   if (( n == 0 )); then
-    entry="$DEST/app.js"; [[ -f "$entry" ]] || entry="$DEST/panel/app.js"
-    [[ -f "$entry" ]] || die 'No app.js found in the panel folder.'
+    entry="$(find_entry)" || {
+      echo "Files found in $DEST (first 40):"; find "$DEST" -maxdepth 3 -not -path '*/node_modules/*' 2>/dev/null | head -40 | sed 's/^/    /'
+      die "No app.js / server.js found in the panel folder (see the list above)."; }
+    echo "  entry file: $entry"
     cat > /etc/systemd/system/hero-cloud.service <<UNIT
 [Unit]
 Description=Hero Cloud V1 Panel
@@ -106,7 +108,7 @@ WantedBy=multi-user.target
 UNIT
     echo '  (default service created: hero-cloud)'
   fi
-  systemctl daemon-reload
+  systemctl daemon-reload || true
   for s in /etc/systemd/system/hero-cloud*.service; do [[ -f "$s" ]] && systemctl enable --now "$(basename "$s")" >/dev/null 2>&1 || true; done
 }
 
@@ -131,6 +133,36 @@ pull_from_server(){
   ok "Panel copied from $from (the .env was copied too; the database and VM disks were not)."
 }
 
+# The zip may have a wrapper folder, a nested folder, or the files directly in its root.
+resolve_root(){
+  local d="$1" i; local -a kids=()
+  if [[ -f "$d/app.js" || -f "$d/package.json" || -f "$d/server.js" || -f "$d/index.js" ]]; then
+    mkdir -p "$W/root"
+    find "$d" -mindepth 1 -maxdepth 1 -not -name services -not -name __MACOSX -exec mv {} "$W/root/" \;
+    printf '%s' "$W/root"; return 0
+  fi
+  for i in 1 2 3 4; do
+    mapfile -t kids < <(find "$d" -mindepth 1 -maxdepth 1 -type d -not -name services -not -name __MACOSX)
+    (( ${#kids[@]} == 1 )) || break
+    d="${kids[0]}"
+    [[ -f "$d/app.js" || -f "$d/package.json" || -f "$d/server.js" || -f "$d/index.js" || -d "$d/panel" ]] && break
+  done
+  printf '%s' "$d"
+}
+find_entry(){
+  local f main
+  if [[ -f "$DEST/package.json" ]] && command -v node >/dev/null 2>&1; then
+    main="$(node -p "try{require(process.argv[1]).main||''}catch(e){''}" "$DEST/package.json" 2>/dev/null || true)"
+    [[ -n "$main" && -f "$DEST/$main" ]] && { printf '%s' "$DEST/$main"; return 0; }
+  fi
+  for f in app.js server.js index.js panel/app.js panel/server.js panel/index.js src/index.js src/app.js src/server.js; do
+    [[ -f "$DEST/$f" ]] && { printf '%s' "$DEST/$f"; return 0; }
+  done
+  f="$(find "$DEST" -maxdepth 3 \( -name app.js -o -name server.js \) -not -path '*/node_modules/*' 2>/dev/null | head -n1)"
+  [[ -n "$f" ]] && { printf '%s' "$f"; return 0; }
+  return 1
+}
+
 need_tools
 ZIP=''
 if [[ -n "${HERO_FROM:-}" ]]; then
@@ -150,8 +182,8 @@ fi
 info 'Unpacking...'
 mkdir -p "$W/x"; if command -v unzip >/dev/null 2>&1; then unzip -qo "$ZIP" -d "$W/x"; else python3 -m zipfile -e "$ZIP" "$W/x"; fi
 fi
-SRC_DIR="$(find "$W/x" -mindepth 1 -maxdepth 1 -type d -not -name services | head -n1)"
-[[ -n "$SRC_DIR" ]] || die 'The zip has an unexpected layout (no panel folder inside).'
+SRC_DIR="$(resolve_root "$W/x")"
+[[ -n "$SRC_DIR" && -d "$SRC_DIR" ]] || die 'The zip has an unexpected layout (no panel folder inside).'
 
 if [[ -d "$DEST" ]]; then
   bk="${DEST}.backup-$(date +%Y%m%d-%H%M%S)"; info "Existing install found; backing it up to $bk"
